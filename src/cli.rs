@@ -665,6 +665,9 @@ async fn run_output_pager(entries: &[ToolOutputEntry]) {
     // vendored tree (empty today). See utils/pager for the full order. Windows has no system less, and before this the same keystroke
     // paged when codemason was started from Git Bash and dumped every stored
     // tool output into the scrollback when it was started from PowerShell.
+    // [browser build] cm2 and the pager share one terminal here, and the pager runs on the alternate screen:
+    // anything printed while it is open is thrown away when the screen is restored. Hold output until it exits.
+    crate::utils::term_out::hold_output();
     let paged = match crate::utils::pager::resolve_pager() {
         Some(less) => tokio::process::Command::new(less)
             .arg("-R")
@@ -674,6 +677,7 @@ async fn run_output_pager(entries: &[ToolOutputEntry]) {
             .is_ok(),
         None => false,
     };
+    crate::utils::term_out::release_output();
     if !paged {
         if let Ok(s) = std::fs::read_to_string(&tmp) {
             cmprintln!("{s}");
@@ -1147,7 +1151,8 @@ pub fn setup(cwd: &str, dangerously_skip_permissions: bool) {
     if dangerously_skip_permissions {
         #[cfg(unix)]
         {
-            if unsafe { libc::getuid() } == 0 {
+            // BrowserPod: root is the only user inside the browser sandbox, which cannot reach the host.
+            if cfg!(not(target_vendor = "browserpod")) && unsafe { libc::getuid() } == 0 {
                 eprintln!("Error: --dangerously-skip-permissions cannot be used with root/sudo privileges");
                 std::process::exit(1);
             }

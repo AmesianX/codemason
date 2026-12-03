@@ -320,12 +320,34 @@ pub fn get_max_tokens() -> i64 {
 // exactly. Its presence also flips context handling to the upstream-faithful
 // path (the non-canonical _manage_context pre-send trim switches OFF).
 //
-// Cache: (key, value) where key is the model name the cache was built for;
-// a miss (None value) is cached too, so we don't re-stat every count. Rebuilt
-// when config.model_name changes (an early count before resolve_model() adopts
-// the served id must not pin the fallback for the whole process).
-type TokenizerCache = Option<(String, Option<Arc<tokenizers::Tokenizer>>)>;
-static MODEL_TOKENIZER: Lazy<Mutex<TokenizerCache>> = Lazy::new(|| Mutex::new(None));
+// Loading is BACKGROUND, never on the caller's path. Building the tokenizer
+// parses a ~20MB tokenizer.json into the BPE tables: ~0.3s native, but 2.6-8s
+// under WebAssembly and 23-40s under x86 emulation (measured 11-29), and the
+// startup warning below used to pay it just to learn whether the file exists.
+// A count asked for while it loads takes the heuristic — honest, and it only
+// ever covers the tail after the last server usage anchor
+// (token_count_with_estimation), so nothing has to be "corrected" afterwards:
+// every count is recomputed from scratch and turns exact once Ready.
+//
+// Cache: (key, state) where key is the model name the cache was built for.
+// Rebuilt when config.model_name changes (an early count before
+// resolve_model() adopts the served id must not pin the fallback for the
+// whole process).
+#[derive(Clone)]
+enum TokState {
+    /// No candidate file exists.
+    Absent,
+    /// A file exists; the loader thread is parsing it.
+    Loading,
+    Ready(Arc<tokenizers::Tokenizer>),
+    /// A file exists but could not be parsed. `reported` = warning shown.
+    Failed { path: std::path::PathBuf, reported: bool },
+}
+/// One (model -> state) slot plus its loader. The process uses MODEL_TOKENIZER;
+/// tests build their own slot so they never race the global one.
+#[derive(Clone, Default)]
+struct TokenizerSlot(Arc<Mutex<Option<(String, TokState)>>>);
+static MODEL_TOKENIZER: Lazy<TokenizerSlot> = Lazy::new(TokenizerSlot::default);
 
 /// Candidate roots for the bundled tokenizer tree. Python resolved relative to
 /// the package __file__; the binary equivalent is the executable's directory
@@ -348,58 +370,123 @@ fn bundled_roots() -> Vec<std::path::PathBuf> {
     roots
 }
 
-/// Load the served model's own tokenizer for the currently-configured model,
-/// or None if unavailable. Keyed by config.model_name (no hardcoded name).
-/// First existing candidate wins:
+/// Path of the served model's own tokenizer.json for the configured model,
+/// or None. A stat, never a parse. First existing candidate wins:
 ///   1./2. <bundled root>/tokenizer/<model>/tokenizer.json
 ///   3.    <model_dir>/<model>/tokenizer.json
 ///   4.    <model_dir>/tokenizer.json  (model_dir = an HF checkout)
-/// Returns None (=> CJK-aware heuristic) if none found or the file is bad.
-pub fn get_model_tokenizer() -> Option<Arc<tokenizers::Tokenizer>> {
-    let cfg = crate::utils::config::get_config();
-    let model = cfg.model_name.trim().to_string();
+fn model_tokenizer_path(model: &str, model_dir: &str) -> Option<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if !model.is_empty() {
+        for root in bundled_roots() {
+            candidates.push(root.join("tokenizer").join(model).join("tokenizer.json"));
+        }
+        if !model_dir.is_empty() {
+            candidates.push(std::path::Path::new(model_dir).join(model).join("tokenizer.json"));
+        }
+    }
+    if !model_dir.is_empty() {
+        candidates.push(std::path::Path::new(model_dir).join("tokenizer.json"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
 
-    {
-        let cache = MODEL_TOKENIZER.lock();
-        if let Some((key, value)) = cache.as_ref() {
-            if *key == model {
-                return value.clone();
+impl TokenizerSlot {
+    /// State for `model`, starting the background load on first sight.
+    /// Never blocks on the parse.
+    fn state_for(&self, model: &str, model_dir: &str) -> TokState {
+        let mut cache = self.0.lock();
+        if let Some((key, st)) = cache.as_ref() {
+            if key == model {
+                return st.clone();
+            }
+        }
+        let st = match model_tokenizer_path(model, model_dir) {
+            None => TokState::Absent,
+            Some(path) => {
+                let (slot, key) = (self.clone(), model.to_string());
+                std::thread::spawn(move || {
+                    let loaded = tokenizers::Tokenizer::from_file(&path).ok().map(Arc::new);
+                    let mut cache = slot.0.lock();
+                    // A model switch while parsing re-keyed the slot: drop this result.
+                    if let Some((k, st @ TokState::Loading)) = cache.as_mut() {
+                        if *k == key {
+                            *st = match loaded {
+                                Some(t) => TokState::Ready(t),
+                                None => TokState::Failed { path, reported: false },
+                            };
+                        }
+                    }
+                });
+                TokState::Loading
+            }
+        };
+        *cache = Some((model.to_string(), st.clone()));
+        st
+    }
+
+    /// Bounded wait for a load in progress to settle.
+    fn wait_for(&self, model: &str, model_dir: &str, timeout: std::time::Duration) -> TokState {
+        let end = std::time::Instant::now() + timeout;
+        loop {
+            match self.state_for(model, model_dir) {
+                TokState::Loading if std::time::Instant::now() < end => {
+                    std::thread::sleep(std::time::Duration::from_millis(20))
+                }
+                st => return st,
             }
         }
     }
 
-    let model_dir = cfg.model_dir.trim().to_string();
+    /// The failed path, the first time it is asked after the failure.
+    fn take_failure(&self) -> Option<std::path::PathBuf> {
+        let mut cache = self.0.lock();
+        if let Some((_, TokState::Failed { path, reported })) = cache.as_mut() {
+            if !*reported {
+                *reported = true;
+                return Some(path.clone());
+            }
+        }
+        None
+    }
+}
 
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    if !model.is_empty() {
-        for root in bundled_roots() {
-            candidates.push(root.join("tokenizer").join(&model).join("tokenizer.json"));
-        }
-        if !model_dir.is_empty() {
-            candidates.push(
-                std::path::Path::new(&model_dir).join(&model).join("tokenizer.json"),
-            );
-        }
-    }
-    if !model_dir.is_empty() {
-        candidates.push(std::path::Path::new(&model_dir).join("tokenizer.json"));
-    }
+/// State for the configured model (see TokenizerSlot::state_for).
+fn tokenizer_state() -> TokState {
+    let cfg = crate::utils::config::get_config();
+    MODEL_TOKENIZER.state_for(cfg.model_name.trim(), cfg.model_dir.trim())
+}
 
-    let mut loaded: Option<Arc<tokenizers::Tokenizer>> = None;
-    for tok_path in candidates {
-        if tok_path.is_file() {
-            // Bad file -> stay on the heuristic fallback path.
-            loaded = tokenizers::Tokenizer::from_file(&tok_path).ok().map(Arc::new);
-            break;
-        }
+/// Start loading the configured model's tokenizer in the background. Call as
+/// early as the model name is known; idempotent.
+pub fn preload_model_tokenizer() {
+    let _ = tokenizer_state();
+}
+
+/// The served model's own tokenizer when it has finished loading, else None
+/// (=> CJK-aware heuristic). Never blocks: absent, still loading and
+/// unparseable all read as None here.
+pub fn get_model_tokenizer() -> Option<Arc<tokenizers::Tokenizer>> {
+    match tokenizer_state() {
+        TokState::Ready(t) => Some(t),
+        _ => None,
     }
-    *MODEL_TOKENIZER.lock() = Some((model, loaded.clone()));
-    loaded
+}
+
+/// Wait (bounded) for a load in progress to settle; returns the tokenizer if
+/// it ended Ready. For callers that need the exact count and can afford to
+/// wait — tests, mainly.
+pub fn wait_model_tokenizer(timeout: std::time::Duration) -> Option<Arc<tokenizers::Tokenizer>> {
+    let cfg = crate::utils::config::get_config();
+    match MODEL_TOKENIZER.wait_for(cfg.model_name.trim(), cfg.model_dir.trim(), timeout) {
+        TokState::Ready(t) => Some(t),
+        _ => None,
+    }
 }
 
 /// True when a tokenizer for `model` ships alongside the binary (candidates
-/// 1-2 of get_model_tokenizer). When this holds, config.model_dir is redundant
-/// — the bundle always wins.
+/// 1-2 of model_tokenizer_path). When this holds, config.model_dir is
+/// redundant — the bundle always wins.
 pub fn bundled_tokenizer_exists(model: &str) -> bool {
     let model = model.trim();
     if model.is_empty() {
@@ -410,10 +497,20 @@ pub fn bundled_tokenizer_exists(model: &str) -> bool {
         .any(|d| d.join("tokenizer").join(model).join("tokenizer.json").is_file())
 }
 
-/// True when the exact model tokenizer is available (accurate-counting mode).
-/// Gates OFF the non-canonical _manage_context trim in the backends.
+/// True when the exact model tokenizer is available (accurate-counting mode):
+/// its file exists and has not failed to parse. Loading counts as available —
+/// this answers "is there a tokenizer", not "is it parsed yet", so it is a
+/// stat, not a 20MB parse. Gates OFF the non-canonical _manage_context trim in
+/// the backends and the startup warning.
 pub fn has_model_tokenizer() -> bool {
-    get_model_tokenizer().is_some()
+    matches!(tokenizer_state(), TokState::Loading | TokState::Ready(_))
+}
+
+/// Path of a tokenizer that existed but failed to parse, the first time it is
+/// asked after the failure. The REPL shows the warning at the next turn
+/// boundary (a loader thread printing would tear the input line).
+pub fn take_tokenizer_load_failure() -> Option<std::path::PathBuf> {
+    MODEL_TOKENIZER.take_failure()
 }
 
 /// Script-aware character heuristic, used whenever the served model's own
@@ -455,6 +552,53 @@ pub fn count_text_tokens(text: &str) -> i64 {
         }
     }
     heuristic_token_count(text, 4)
+}
+
+/// Token count for a string that repeats turn after turn, byte for byte — the
+/// tool-schema block and the system prompt are rebuilt identically on every
+/// request, and encoding them again dominates the request path on a slow CPU.
+///
+/// Measured 2026-12-03, inside v86 (an emulated single-core i686 — the browser
+/// trial console): re-encoding ~20k tokens of tool schemas plus the system
+/// prompt cost ~1.5s per turn. The runtime has ONE worker thread there, so the
+/// prompt engine's 100ms repaint tick could not run while it encoded: the
+/// elapsed counter froze mid-request and then jumped to the true elapsed. The
+/// work was never visible natively (tens of ms), which is why the call site
+/// called it cheap.
+///
+/// Exact, not hashed. The entry holds the text and compares it, so no
+/// collision can hand back another string's count. Bounded: the inputs are few
+/// (one tool-set, one system prompt) and long-lived, so a short LRU is enough
+/// and a session cannot grow this without bound.
+pub fn count_text_tokens_repeated(text: &str) -> i64 {
+    const CACHE_MAX: usize = 8;
+    static CACHE: Lazy<Mutex<Vec<(String, i64)>>> = Lazy::new(|| Mutex::new(Vec::new()));
+    if text.is_empty() {
+        return 0;
+    }
+    // A tokenizer that is still loading would make the heuristic the answer we
+    // then cached for the whole session. Only cache once the exact one is in.
+    if get_model_tokenizer().is_none() {
+        return count_text_tokens(text);
+    }
+    {
+        let mut c = CACHE.lock();
+        if let Some(i) = c.iter().position(|(t, _)| t == text) {
+            let hit = c.remove(i); // most-recent last
+            let n = hit.1;
+            c.push(hit);
+            return n;
+        }
+    }
+    let n = count_text_tokens(text);
+    let mut c = CACHE.lock();
+    if !c.iter().any(|(t, _)| t == text) {
+        if c.len() >= CACHE_MAX {
+            c.remove(0);
+        }
+        c.push((text.to_string(), n));
+    }
+    n
 }
 
 // === Token Counting Functions ===
@@ -672,8 +816,12 @@ pub fn rough_token_count_estimation(content: &str, bytes_per_token: i64) -> i64 
     if content.is_empty() {
         return 0;
     }
-    if has_model_tokenizer() {
-        return count_text_tokens(content);
+    // Ready, not merely present: while it loads, the caller's bytes_per_token
+    // heuristic applies (count_text_tokens would fall back at a fixed 4).
+    if let Some(tok) = get_model_tokenizer() {
+        if let Ok(enc) = tok.encode(content, true) {
+            return enc.get_ids().len() as i64;
+        }
     }
     heuristic_token_count(content, bytes_per_token)
 }
@@ -924,6 +1072,27 @@ pub fn token_count_with_estimation(messages: &[Message]) -> i64 {
 
 #[cfg(test)]
 mod tests {
+
+    /// The cached count must equal the uncached one — a cache that returns a
+    /// different number would silently mis-size every context budget.
+    #[test]
+    fn repeated_count_matches_direct_count() {
+        for t in ["", "hello world", "한글과 code if (x) { return 1; }", &"tool schema ".repeat(400)] {
+            assert_eq!(count_text_tokens_repeated(t), count_text_tokens(t), "{:?}", &t[..t.len().min(24)]);
+        }
+    }
+
+    /// Two different strings must not collide onto one entry.
+    #[test]
+    fn repeated_count_keeps_strings_apart() {
+        let a = "aaaa ".repeat(50);
+        let b = "bbbb ".repeat(80);
+        let (na, nb) = (count_text_tokens_repeated(&a), count_text_tokens_repeated(&b));
+        assert_eq!(count_text_tokens_repeated(&a), na);
+        assert_eq!(count_text_tokens_repeated(&b), nb);
+        assert_ne!(na, nb);
+    }
+
     use super::*;
 
     #[test]
@@ -984,6 +1153,89 @@ mod tests {
         assert_eq!(t.latinish, "fn main() { café }".chars().count() as i64);
     }
 
+}
+
+#[cfg(test)]
+mod background_tokenizer_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A fresh dir under the system temp dir (no tempfile dev-dep).
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let d = std::env::temp_dir().join(format!("cm-tok-{tag}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn shipped_tokenizer() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tokenizer/glm-5.3-flash/tokenizer.json")
+    }
+
+    #[test]
+    fn no_file_is_absent_and_never_spawns() {
+        let slot = TokenizerSlot::default();
+        assert!(matches!(slot.state_for("cm-no-such-model", "/nonexistent/cm"), TokState::Absent));
+        assert!(slot.take_failure().is_none());
+    }
+
+    /// The caller is answered Loading at once — the 20MB parse is not on its
+    /// path — and the slot turns Ready with the same ids a foreground load gives.
+    #[test]
+    fn present_file_answers_loading_then_ready() {
+        let src = shipped_tokenizer();
+        if !src.is_file() {
+            return; // tree without the bundled tokenizer
+        }
+        let d = scratch("ready");
+        std::fs::copy(&src, d.join("tokenizer.json")).unwrap();
+        let dir = d.to_str().unwrap();
+        let slot = TokenizerSlot::default();
+        assert!(matches!(slot.state_for("cm-test-model", dir), TokState::Loading));
+        let TokState::Ready(tok) = slot.wait_for("cm-test-model", dir, Duration::from_secs(60)) else {
+            panic!("tokenizer did not become Ready");
+        };
+        let fg = tokenizers::Tokenizer::from_file(&src).unwrap();
+        let text = "안녕하세요 fn main() {}";
+        assert_eq!(
+            tok.encode(text, true).unwrap().get_ids(),
+            fg.encode(text, true).unwrap().get_ids()
+        );
+        assert!(slot.take_failure().is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A file that exists but does not parse ends Failed, and the failure is
+    /// handed out exactly once (one warning, at one turn boundary).
+    #[test]
+    fn unparseable_file_fails_and_reports_once() {
+        let d = scratch("bad");
+        std::fs::write(d.join("tokenizer.json"), b"{ not a tokenizer").unwrap();
+        let dir = d.to_str().unwrap();
+        let slot = TokenizerSlot::default();
+        assert!(matches!(slot.wait_for("cm-bad-model", dir, Duration::from_secs(30)), TokState::Failed { .. }));
+        assert_eq!(slot.take_failure(), Some(d.join("tokenizer.json")));
+        assert!(slot.take_failure().is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A model switch while the old model parses re-keys the slot; the stale
+    /// result must not land under the new key.
+    #[test]
+    fn stale_load_does_not_overwrite_a_new_model() {
+        let src = shipped_tokenizer();
+        if !src.is_file() {
+            return;
+        }
+        let d = scratch("switch");
+        std::fs::copy(&src, d.join("tokenizer.json")).unwrap();
+        let slot = TokenizerSlot::default();
+        assert!(matches!(slot.state_for("cm-old", d.to_str().unwrap()), TokState::Loading));
+        assert!(matches!(slot.state_for("cm-new", "/nonexistent/cm"), TokState::Absent));
+        std::thread::sleep(Duration::from_secs(3)); // > native parse time
+        assert!(matches!(slot.state_for("cm-new", "/nonexistent/cm"), TokState::Absent));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ license = "MIT"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "gzip", "brotli", "deflate", "multipart"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "rustls-tls-native-roots", "gzip", "brotli", "deflate", "multipart"] }
 futures = "0.3"
 async-stream = "0.3"
 tokio-util = "0.7"
@@ -29,7 +29,7 @@ hex = "0.4"
 rand = "0.8"
 aes-gcm = "0.10"
 sha2 = "0.10"
-crossterm = { version = "0.28", features = ["event-stream"] }
+crossterm = { version = "0.29", features = ["event-stream"] }
 unicode-width = "0.2"
 pulldown-cmark = "0.12"
 syntect = "5"

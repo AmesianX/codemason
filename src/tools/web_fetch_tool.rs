@@ -441,6 +441,12 @@ pub fn is_internal_host(hostname: &str) -> bool {
         return blocked_ip(ip);
     }
 
+    // BrowserPod: the VM's resolver hands every name a placeholder in 198.18.0.0/15 (the real request goes out
+    // through the visitor's browser fetch, which never sees that address), so a resolved-address check would
+    // block every site. Literal internal hosts/IPs are still refused above.
+    if cfg!(target_vendor = "browserpod") {
+        return false;
+    }
     // Resolve the name; block if ANY resolved address is internal. (DNS is only
     // queried once here; DNS-rebinding TOCTOU between this and the fetch is out
     // of scope for a local tool.) Blocking DNS call, same as the Python

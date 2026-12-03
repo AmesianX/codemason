@@ -1452,6 +1452,11 @@ pub async fn process_prompt(
     debug: bool,
     spinner: Option<Arc<StreamingSpinner>>,
 ) {
+    // The tokenizer parses in the background; a file that failed to parse is
+    // reported here, once, at a turn boundary (both REPLs) — never mid-input.
+    if let Some(p) = crate::utils::tokens::take_tokenizer_load_failure() {
+        print_tokenizer_warning(&crate::utils::config::get_config().model_name, Some(&p));
+    }
     // The gauge denominator, re-read where a server probe is allowed to block.
     refresh_ctx_limit();
 
@@ -2722,6 +2727,51 @@ async fn interactive_repl(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The red "token counts are estimates" banner. `unparseable` = the file that
+/// existed but failed to load (None = no file at all).
+fn print_tokenizer_warning(model_name: &str, unparseable: Option<&std::path::Path>) {
+    let red_bold = format!("{}{}", colors::BOLD, colors::RED);
+    let model = if model_name.is_empty() {
+        "(server default)".to_string()
+    } else {
+        model_name.to_string()
+    };
+    let headline = match unparseable {
+        None => "  WARNING: the model tokenizer was NOT found.".to_string(),
+        Some(p) => format!("  WARNING: the model tokenizer could NOT be loaded: {}", p.display()),
+    };
+    cmprintln!();
+    cmprintln!("{}", colorize(&"!".repeat(63), &red_bold));
+    cmprintln!("{}", colorize(&headline, &red_bold));
+    cmprintln!(
+        "{}",
+        colorize(
+            &format!("  Token counts are ESTIMATES, not counts (model: {model})."),
+            colors::RED
+        )
+    );
+    cmprintln!(
+        "{}",
+        colorize(
+            "  Auto-compact and context-window checks may be wrong as a result.",
+            colors::RED
+        )
+    );
+    cmprintln!(
+        "{}",
+        colorize(
+            "  Fix: install tokenizer/<model>/tokenizer.json beside the binary",
+            colors::RED
+        )
+    );
+    cmprintln!(
+        "{}",
+        colorize("        (re-run setup.sh / setup.bat from the repo).", colors::RED)
+    );
+    cmprintln!("{}", colorize(&"!".repeat(63), &red_bold));
+    cmprintln!();
+}
+
 async fn run_turn(
     router: &Arc<ReplInputRouter>,
     text: &str,
@@ -2984,6 +3034,8 @@ pub async fn repl_loop(
     // Reconcile the configured model with what the server actually serves
     // BEFORE the first request, so a stale/renamed id self-heals.
     crate::utils::tokens::resolve_model();
+    // Model id settled: start the tokenizer parse now, off this thread.
+    crate::utils::tokens::preload_model_tokenizer();
     let ctx_size = crate::utils::tokens::get_context_size();
 
     // Silence the kernel echo before the banner: the prompt engine does not own
@@ -3053,46 +3105,11 @@ pub async fn repl_loop(
     // fell back without a word while reporting the estimates as if exact.
     // ripgrep's absence has printed a WARNING since day one; this one printed
     // nothing. Say it, in red, once per run.
+    // A stat, not the 20MB parse: the parse is already running in the
+    // background (preload after resolve_model). A file that later fails to
+    // parse is reported at the next turn boundary (process_prompt).
     if !crate::utils::tokens::has_model_tokenizer() {
-        let red_bold = format!("{}{}", colors::BOLD, colors::RED);
-        let model = if bcfg.model_name.is_empty() {
-            "(server default)".to_string()
-        } else {
-            bcfg.model_name.clone()
-        };
-        cmprintln!();
-        cmprintln!("{}", colorize(&"!".repeat(63), &red_bold));
-        cmprintln!(
-            "{}",
-            colorize("  WARNING: the model tokenizer was NOT found.", &red_bold)
-        );
-        cmprintln!(
-            "{}",
-            colorize(
-                &format!("  Token counts are ESTIMATES, not counts (model: {model})."),
-                colors::RED
-            )
-        );
-        cmprintln!(
-            "{}",
-            colorize(
-                "  Auto-compact and context-window checks may be wrong as a result.",
-                colors::RED
-            )
-        );
-        cmprintln!(
-            "{}",
-            colorize(
-                "  Fix: install tokenizer/<model>/tokenizer.json beside the binary",
-                colors::RED
-            )
-        );
-        cmprintln!(
-            "{}",
-            colorize("        (re-run setup.sh / setup.bat from the repo).", colors::RED)
-        );
-        cmprintln!("{}", colorize(&"!".repeat(63), &red_bold));
-        cmprintln!();
+        print_tokenizer_warning(&bcfg.model_name, None);
     }
 
     let bg = crate::utils::goal::get_goal();

@@ -225,6 +225,8 @@ pub async fn run_print(
 
     // Self-heal a stale/renamed model id before the first request.
     crate::utils::tokens::resolve_model();
+    // Model id settled: start the tokenizer parse now, off this thread.
+    crate::utils::tokens::preload_model_tokenizer();
     let model = crate::utils::config::get_config().model_name;
 
     // Resume: restore the stored conversation and keep appending.
