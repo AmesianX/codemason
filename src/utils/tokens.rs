@@ -554,6 +554,53 @@ pub fn count_text_tokens(text: &str) -> i64 {
     heuristic_token_count(text, 4)
 }
 
+/// Token count for a string that repeats turn after turn, byte for byte — the
+/// tool-schema block and the system prompt are rebuilt identically on every
+/// request, and encoding them again dominates the request path on a slow CPU.
+///
+/// Measured 2026-12-03, inside v86 (an emulated single-core i686 — the browser
+/// trial console): re-encoding ~20k tokens of tool schemas plus the system
+/// prompt cost ~1.5s per turn. The runtime has ONE worker thread there, so the
+/// prompt engine's 100ms repaint tick could not run while it encoded: the
+/// elapsed counter froze mid-request and then jumped to the true elapsed. The
+/// work was never visible natively (tens of ms), which is why the call site
+/// called it cheap.
+///
+/// Exact, not hashed. The entry holds the text and compares it, so no
+/// collision can hand back another string's count. Bounded: the inputs are few
+/// (one tool-set, one system prompt) and long-lived, so a short LRU is enough
+/// and a session cannot grow this without bound.
+pub fn count_text_tokens_repeated(text: &str) -> i64 {
+    const CACHE_MAX: usize = 8;
+    static CACHE: Lazy<Mutex<Vec<(String, i64)>>> = Lazy::new(|| Mutex::new(Vec::new()));
+    if text.is_empty() {
+        return 0;
+    }
+    // A tokenizer that is still loading would make the heuristic the answer we
+    // then cached for the whole session. Only cache once the exact one is in.
+    if get_model_tokenizer().is_none() {
+        return count_text_tokens(text);
+    }
+    {
+        let mut c = CACHE.lock();
+        if let Some(i) = c.iter().position(|(t, _)| t == text) {
+            let hit = c.remove(i); // most-recent last
+            let n = hit.1;
+            c.push(hit);
+            return n;
+        }
+    }
+    let n = count_text_tokens(text);
+    let mut c = CACHE.lock();
+    if !c.iter().any(|(t, _)| t == text) {
+        if c.len() >= CACHE_MAX {
+            c.remove(0);
+        }
+        c.push((text.to_string(), n));
+    }
+    n
+}
+
 // === Token Counting Functions ===
 
 /// Extract text content from a message for token estimation.
@@ -1025,6 +1072,27 @@ pub fn token_count_with_estimation(messages: &[Message]) -> i64 {
 
 #[cfg(test)]
 mod tests {
+
+    /// The cached count must equal the uncached one — a cache that returns a
+    /// different number would silently mis-size every context budget.
+    #[test]
+    fn repeated_count_matches_direct_count() {
+        for t in ["", "hello world", "한글과 code if (x) { return 1; }", &"tool schema ".repeat(400)] {
+            assert_eq!(count_text_tokens_repeated(t), count_text_tokens(t), "{:?}", &t[..t.len().min(24)]);
+        }
+    }
+
+    /// Two different strings must not collide onto one entry.
+    #[test]
+    fn repeated_count_keeps_strings_apart() {
+        let a = "aaaa ".repeat(50);
+        let b = "bbbb ".repeat(80);
+        let (na, nb) = (count_text_tokens_repeated(&a), count_text_tokens_repeated(&b));
+        assert_eq!(count_text_tokens_repeated(&a), na);
+        assert_eq!(count_text_tokens_repeated(&b), nb);
+        assert_ne!(na, nb);
+    }
+
     use super::*;
 
     #[test]

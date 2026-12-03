@@ -82,6 +82,16 @@ pub fn count_tokens_precise(text: &str) -> i64 {
     count_text_tokens(text)
 }
 
+/// Same count, for a string that is byte-identical every turn (tool schemas,
+/// system prompt). See utils::tokens::count_text_tokens_repeated — on a slow
+/// CPU the re-encode is what froze the UI mid-request, not the request itself.
+fn count_tokens_precise_repeated(text: &str) -> i64 {
+    if text.is_empty() {
+        return 0;
+    }
+    crate::utils::tokens::count_text_tokens_repeated(text)
+}
+
 // === Utility Functions ===
 
 /// Python-compatible json.dumps with default separators (", ", ": ") and
@@ -2571,16 +2581,22 @@ async fn query_openai_compatible_inner(
     let mut max_output_tokens = options.max_tokens.filter(|t| *t != 0).unwrap_or(cfg.max_tokens);
 
     // Register what the estimate cannot see, now that both parts are built.
-    // Cheap: the tool block is cached per tool-set and the system prompt is
-    // fixed for the session, so this recomputes the same number each turn and
-    // every consumer (compaction included) reads one consistent value.
+    // The tool block is cached per tool-set and the system prompt is fixed for
+    // the session, so this is the same number every turn and every consumer
+    // (compaction included) reads one consistent value.
+    //
+    // It used to re-encode both strings each turn, called cheap because
+    // natively it is tens of ms. On an emulated single core (v86, the browser
+    // trial) it was ~1.5s, and with one runtime worker there the prompt
+    // engine's 100ms repaint tick could not run: the elapsed counter froze
+    // mid-request and jumped afterwards (measured 12-03). Counted once now.
     {
         let mut oob = 0i64;
         if !tool_schemas.is_empty() {
-            oob += count_tokens_precise(&py_json_dumps(&Value::Array(tool_schemas.clone())));
+            oob += count_tokens_precise_repeated(&py_json_dumps(&Value::Array(tool_schemas.clone())));
         }
         if !params.system_prompt.is_empty() {
-            oob += count_tokens_precise(&system_prompt_messages(&params.system_prompt).join("\n\n"));
+            oob += count_tokens_precise_repeated(&system_prompt_messages(&params.system_prompt).join("\n\n"));
         }
         crate::utils::tokens::set_out_of_band_tokens(&tool_cache_key, oob);
     }
@@ -2860,7 +2876,7 @@ async fn query_openai_compatible_inner(
         let tools_tokens = request_body
             .get("tools")
             .filter(|t| t.as_array().map(|a| !a.is_empty()).unwrap_or(false))
-            .map(|t| count_tokens_precise(&py_json_dumps(t)))
+            .map(|t| count_tokens_precise_repeated(&py_json_dumps(t)))
             .unwrap_or(0);
         crate::utils::tokens::set_prefill_expectation(
             tokens_of(new_from..msgs.len()),

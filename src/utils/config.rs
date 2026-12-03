@@ -1556,18 +1556,45 @@ pub fn reset_config() {
 /// and nothing leaves the machine. This warns rather than refuses, because a
 /// gateway reachable only over a trusted link is a deliberate deployment and
 /// breaking a working one is not this function's call.
-fn warn_plaintext_endpoint(url: &str, label: &str) {
-    static WARNED: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
+/// Does the plaintext warning apply to this endpoint? Split out so the rule is
+/// testable on its own — the warning itself latches in a global set, so a test
+/// that called it could only ever observe the first verdict.
+fn plaintext_warning_applies(url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(url.trim()) else {
-        return;
+        return false;
     };
     if parsed.scheme() != "http" {
-        return;
+        return false;
     }
     let host = parsed.host_str().unwrap_or("").to_lowercase();
     if host == "localhost" || host == "::1" || host.starts_with("127.") {
+        return false;
+    }
+    // A .invalid name can never resolve on the real Internet — RFC 6761 §6.4
+    // reserves it for exactly that. So a request to one is not about to cross a
+    // network: something in the host environment is answering it locally. The
+    // browser trial is the case in hand — the guest asks for
+    // http://gw.cm-localvm.invalid and the page's own fetch bridge serves it
+    // inside the tab, then goes out over https itself, so the plaintext hop
+    // never leaves the process. Same reasoning as the loopback exemption:
+    // the warning's premise does not hold, so the warning is noise.
+    if host == "invalid" || host.ends_with(".invalid") {
+        return false;
+    }
+    true
+}
+
+fn warn_plaintext_endpoint(url: &str, label: &str) {
+    static WARNED: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
+    // The rule lives in plaintext_warning_applies and only there — two copies
+    // means one of them gets fixed.
+    if !plaintext_warning_applies(url) {
         return;
     }
+    let host = url::Url::parse(url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
+        .unwrap_or_default();
     if !WARNED.lock().insert(label.to_string()) {
         return;
     }
@@ -1589,6 +1616,30 @@ fn warn_plaintext_endpoint(url: &str, label: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The plaintext warning is about a key crossing a network. Where there is
+    /// no network to cross it must stay quiet, or the one deployment that is
+    /// safe by construction is the one that nags.
+    #[test]
+    fn plaintext_warning_skips_hosts_that_cannot_resolve() {
+        let quiet = [
+            "http://127.0.0.1:8000/v1",           // loopback
+            "http://localhost:8000/v1",
+            "http://gw.cm-localvm.invalid/v1",    // RFC 6761: never resolves
+            "http://search.cm-localvm.invalid",
+            "https://gw.example.com/v1",          // not plaintext at all
+        ];
+        let loud = [
+            "http://gw.example.com/v1",           // a real name over plaintext
+            "http://192.168.1.50:8000/v1",        // a LAN host is still a network
+        ];
+        for u in quiet {
+            assert!(!plaintext_warning_applies(u), "should stay quiet: {u}");
+        }
+        for u in loud {
+            assert!(plaintext_warning_applies(u), "should warn: {u}");
+        }
+    }
 
     /// Another product's directories are not read unless asked for.
     ///
